@@ -2,7 +2,10 @@ import json
 
 import pytest
 
+from fitcheck import serve
 from fitcheck.cli import main
+
+GIB = 2**30
 
 CONFIG = {
     "hidden_size": 64,
@@ -179,3 +182,80 @@ def test_recommend_writes_nothing_for_unmodeled_models(folder, tmp_path, capsys)
 def test_recommend_says_when_nothing_fits(llama_folder, tmp_path):
     with pytest.raises(SystemExit, match="no setup fits"):
         main(["recommend", str(llama_folder), "--gpu-mem", "0.001"])
+
+
+SERVE_CONFIG = {
+    "model_type": "llama",
+    "hidden_size": 64,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "vocab_size": 128,
+    "max_position_embeddings": 1024,
+}
+
+
+@pytest.fixture
+def serve_folder(tmp_path, make_safetensors, monkeypatch):
+    monkeypatch.setattr(serve, "profile_peak", lambda *a: 0)
+    (tmp_path / "config.json").write_text(json.dumps(SERVE_CONFIG))
+    (tmp_path / "model.safetensors").write_bytes(make_safetensors({"w": [1024, 1024]}))
+    return tmp_path
+
+
+def test_serve_prints_breakdown_verdict_and_command(serve_folder, capsys):
+    main(["serve", str(serve_folder), "--gpu-mem", "1"])
+    out = capsys.readouterr().out
+    assert "vLLM serving, bf16 on 1 GPU(s) of 1 GiB" in out
+    assert "weights" in out and "KV cache" in out
+    # 2 layers * 2 * 2 KV heads * head_dim 16 * 2 bytes
+    assert "KV cache: 256 bytes per token per GPU" in out
+    assert "max_model_len 1,024 fits: yes" in out
+    assert f"vllm serve {serve_folder}" in out
+    assert "--max-model-len 1024" in out
+
+
+def test_serve_says_unknown_and_gives_no_command_for_unmodeled(serve_folder, capsys):
+    (serve_folder / "config.json").write_text(
+        json.dumps({**SERVE_CONFIG, "model_type": "foo"})
+    )
+    main(["serve", str(serve_folder), "--gpu-mem", "1"])
+    out = capsys.readouterr().out
+    assert "Not modeled: vLLM serving of 'foo'" in out
+    assert "fits: unknown" in out
+    assert "vllm serve" not in out
+
+
+def test_serve_prints_longest_fitting_length_when_max_model_len_is_too_big(
+    serve_folder, capsys
+):
+    main(
+        [
+            "serve",
+            str(serve_folder),
+            "--gpu-mem",
+            "0.01",
+            "--gpu-memory-utilization",
+            "1",
+            "--max-model-len",
+            "100000",
+        ]
+    )
+    out = capsys.readouterr().out
+    # budget round(0.01 * 2**30) = 10,737,418; weights (2**20 + 1024 * 16) * 2
+    # = 2,129,920; KV 8,607,498 // (16 * 256) = 2101 blocks; (2101 - 1) * 16.
+    assert "Longest context that fits: 33,600 tokens." in out
+    assert "max_model_len 100,000 fits: no" in out
+    assert "The longest context that fits instead, 33,600 tokens:" in out
+    assert "--max-model-len 33600" in out
+
+
+def test_serve_says_it_wont_start_when_the_context_leaves_too_little(
+    serve_folder, capsys, monkeypatch
+):
+    monkeypatch.setattr(serve, "CONTEXT_BYTES", 10 * GIB)
+    main(["serve", str(serve_folder), "--gpu-mem", "1"])
+    out = capsys.readouterr().out
+    assert "vLLM won't start" in out
+    assert "fits: no" in out
+    assert "vllm serve" not in out
