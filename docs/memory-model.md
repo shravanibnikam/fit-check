@@ -265,6 +265,38 @@ The training script must still set what the config can't hold: the attention imp
 
 Predicted and measured are peak allocated memory, without the CUDA context. All three picks trained, and both rejected setups ran out of memory. Without the margin, ZeRO-0 with accumulation 4 would have been called a fit. The margin saved that verdict, but only because the gap was small next to it: the 8.2% error on the ZeRO-1 run with accumulation was more than twice the margin. An allocator trace then found the missing term, ZeRO-1's reduce bucket, which brings that run to 0.7%. Gradient accumulation at the other stages is still reported as not modeled (see "ZeRO stages").
 
+## Serving
+
+`fitcheck serve` estimates how much KV cache vLLM gets on each GPU, read from the vLLM v0.32.0 source. vLLM decides this once at startup, and the formula follows its steps (`determine_available_memory` in `vllm/v1/worker/gpu_worker.py`):
+
+    budget    = ceil(total GPU memory × gpu_memory_utilization)
+    KV memory = budget − weights − other buffers − profile run peak − CUDA graphs
+    blocks    = KV memory // (block_size × KV bytes per token)
+
+The budget is a share of the GPU's total memory, not of what is free (`request_memory` in `vllm/v1/worker/utils.py`). The CUDA context and NCCL buffers, allocated before vLLM takes its first memory snapshot, are not taken from it. But vLLM refuses to start if the budget is more than the memory still free at that point, so a utilization near 1 fails. The default utilization is 0.92. For "total GPU memory", use what `torch.cuda.mem_get_info()` reports: 15,636,037,632 bytes (14.56 GiB) on a Kaggle T4, not the 15 GiB on the label.
+
+**Weights.** One copy in the serving dtype, split by tensor parallelism the way vLLM's parallel layers split each tensor (`vllm/model_executor/layers/linear.py`, `vocab_parallel_embedding.py`). Column- and row-parallel linears split by the TP size. K and V split by KV head. When there are fewer KV heads than GPUs, each GPU keeps a whole head, so the K/V projections are replicated. The embedding and an untied output head pad the vocabulary to a multiple of 64, then split it. Norm weights and row-parallel biases stay whole on every GPU. vLLM also keeps one rotary cos/sin cache of max_position_embeddings × head_dim in the model dtype (`rotary_embedding/base.py`). For Qwen2.5-0.5B in fp16 that is 0.92 GiB on one GPU and 0.46 GiB on each of two.
+
+On a T4, a bf16 checkpoint with `--dtype auto` falls back to fp16, and `--dtype bfloat16` is an error (`_resolve_auto_dtype` in `vllm/config/model.py`, `check_if_supports_dtype` in `platforms/cuda.py`). fp8 KV cache needs SM89 or newer with the Triton attention backend that a T4 uses.
+
+**Profile run peak.** Before sizing the KV cache, vLLM runs one forward pass over `max_num_batched_tokens` tokens (default 2048 for `vllm serve` on GPUs under 70 GiB), split into R = min(tokens, `max_num_seqs`) requests, then the sampler on each request's last token (`profile_run` in `gpu_model_runner.py`). The highest allocated memory above what stays allocated afterwards is taken from the budget (`memory_profiling` in `vllm/utils/mem_utils.py`). As with training, the output head dominates. At the peak in the sampler these are alive, with V the vocabulary and b the dtype's bytes:
+
+| Tensor | Bytes |
+|---|---|
+| logits, gathered to the full vocabulary on every rank | R · V · b |
+| fp32 copy of the logits (`Sampler.forward`) | 4 · R · V |
+| softmax probabilities (`forward_native`) | 4 · R · V |
+| exponential noise for sampling (`random_sample`) | 4 · R · V |
+| forward hidden states, last-token rows and their random copy | (T + 2R) · h · b |
+
+Top-k and top-p run in place in a Triton kernel, so there is no sort and no int64 index tensor. During profiling vLLM sets `max_split_size_mb=20`, so every tensor of 20 MiB or more takes a whole allocator segment, rounded up to 2 MiB (`should_split` and `get_allocation_size` in PyTorch's `CUDACachingAllocator.cpp`). For Qwen2.5-0.5B with R = 256 that is 530 MiB, the same for any TP size, because every rank gathers the full logits. The forward pass peaks in an MLP: gate_up (2I/tp per token), the SiLU-and-mul output (I/tp), the attention output (q/tp) and two residuals (2h), all in the model dtype. It takes 68 MiB for the same model and only wins above about 16k batched tokens. The forward term is inferred from the compiled graph, not traced. Attention allocates nothing extra in the profile run: it has no metadata yet and just zeroes its output.
+
+**Other buffers and CUDA graphs.** What stays allocated after the profile run besides the weights: the model runner's input buffers (about T · h · b), the Triton top-k buffer (one fp32 vocabulary row per SM, 24 MB on a T4 with Qwen's vocabulary), the cuBLAS workspace and allocator rounding. vLLM then captures a couple of CUDA graphs per mode and extrapolates their memory to every graph it will capture (`profile_cudagraph_memory`), and takes that from the budget too. Both are `CALIBRATE` constants, fitted by `fitcheck calibrate` from vLLM's own startup log on a T4. `--enforce-eager` captures no graphs.
+
+**KV cache.** Every layer keeps K and V for each token: 2 × KV heads per GPU × head_dim × KV dtype bytes per layer, in pages of `block_size` (16) tokens (`AttentionSpec.page_size_bytes` in `vllm/v1/kv_cache_interface.py`). Qwen2.5-0.5B needs 24 × 2 × 2 × 64 × 2 = 12,288 bytes per token. The number of blocks is the KV memory divided by the bytes per block, rounded down (`get_kv_cache_config_from_groups` in `kv_cache_utils.py`). vLLM logs the capacity as blocks / ceil(max_model_len / 16) sequences of max_model_len tokens, and that times max_model_len as "GPU KV cache size: N tokens". One block is the null block that `BlockPool` holds back, so the longest context vLLM starts with is (blocks − 1) × 16 tokens (`check_enough_kv_cache_memory`). `fitcheck serve` prints both and writes a `vllm serve` command for the requested length, or for the longest that fits.
+
+Only dense models with full attention in every layer are modeled: Llama, Mistral without a sliding window, Qwen2 and Qwen3. For anything else the verdict is "unknown". Sliding-window and linear-attention layers (Gemma 4, Qwen3.5) go through vLLM's hybrid KV cache manager, which needs fewer blocks per sequence for those layers, so an estimate that ignored them could be wrong in either direction.
+
 ## Not modeled yet
 
 These are known gaps. Each should show up as error in the Phase 3 calibration runs or get its own term. The last three are detected from `config.json`: the CLI names them and answers "unknown" instead of "yes", unless the part it counts already exceeds the GPU, since what is left out only adds memory.
@@ -290,3 +322,4 @@ These are known gaps. Each should show up as error in the Phase 3 calibration ru
 - PyTorch source, github.com/pytorch/pytorch: `tools/autograd/derivatives.yaml`, `aten/src/ATen/native/transformers/cuda/sdp_utils.cpp`.
 - PyTorch CUDA notes, "Memory management", docs.pytorch.org/docs/stable/notes/cuda.html, and `c10/cuda/CUDACachingAllocator.cpp`.
 - safetensors format, github.com/huggingface/safetensors.
+- vLLM source, github.com/vllm-project/vllm, read at v0.32.0: `v1/worker/gpu_worker.py`, `v1/worker/gpu_model_runner.py`, `v1/worker/utils.py`, `utils/mem_utils.py`, `v1/core/kv_cache_utils.py`, `v1/kv_cache_interface.py`, `v1/sample/sampler.py`, `v1/sample/ops/topk_topp_sampler.py`, `model_executor/layers/linear.py`, `model_executor/layers/vocab_parallel_embedding.py`, `model_executor/layers/logits_processor.py`, `config/model.py`, `platforms/cuda.py`.
