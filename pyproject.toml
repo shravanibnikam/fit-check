@@ -41,6 +41,15 @@ deepspeed = [
     "torch==2.14.1",
 ]
 
+# For kernels/ only (Phase 6): the Helion kernel, its tests and benchmark.
+# Pinned to what the Kaggle T4 run installs. Triton has no macOS wheels; on
+# Linux it lets the kernel tests run on CPU through Triton's interpreter.
+kernel = [
+    "helion==1.6.0",
+    "torch==2.14.1",
+    "triton==3.8.0; sys_platform == 'linux'",
+]
+
 [tool.uv.extra-build-dependencies]
 # DeepSpeed ships only an sdist, and its setup.py imports torch.
 deepspeed = [{ requirement = "torch", match-runtime = true }]

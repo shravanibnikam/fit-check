@@ -32,3 +32,17 @@ jobs:
           python-version: "3.12"
       - run: uv sync --locked --group deepspeed
       - run: uv run --group deepspeed pytest
+
+  # Runs the Helion kernels in kernels/ on CPU in Triton's interpreter
+  # (kernels/test_fused_linear_ce.py). The GPU runs are on Kaggle.
+  kernel-interpreter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked --group kernel
+      - run: uv run --group kernel pytest kernels
+        env:
+          TRITON_INTERPRET: "1"
