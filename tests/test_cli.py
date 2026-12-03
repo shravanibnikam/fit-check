@@ -197,7 +197,8 @@ SERVE_CONFIG = {
 
 @pytest.fixture
 def serve_folder(tmp_path, make_safetensors, monkeypatch):
-    monkeypatch.setattr(serve, "profile_peak", lambda *a: 0)
+    monkeypatch.setattr(serve, "profile_peak", lambda *a, **k: 0)
+    monkeypatch.setattr(serve, "penalty_buffer_bytes", lambda *a: 0)
     (tmp_path / "config.json").write_text(json.dumps(SERVE_CONFIG))
     (tmp_path / "model.safetensors").write_bytes(make_safetensors({"w": [1024, 1024]}))
     return tmp_path
@@ -213,6 +214,20 @@ def test_serve_prints_breakdown_verdict_and_command(serve_folder, capsys):
     assert "max_model_len 1,024 fits: yes" in out
     assert f"vllm serve {serve_folder}" in out
     assert "--max-model-len 1024" in out
+
+
+def test_serve_notes_the_compile_cache_and_the_all_reduce(
+    serve_folder, monkeypatch, capsys
+):
+    # 0.25 GiB more peak on the first start than from the compile cache.
+    peak = lambda *a, cached=False: 0 if cached else 2**28
+    monkeypatch.setattr(serve, "profile_peak", peak)
+    main(["serve", str(serve_folder), "--gpu-mem", "1", "--gpus", "2"])
+    out = capsys.readouterr().out
+    assert "from vLLM's compile cache leaves 0.25 GiB more" in out
+    assert "without peer-to-peer access" in out
+    main(["serve", str(serve_folder), "--gpu-mem", "1", "--gpus", "2", "--p2p"])
+    assert "with peer-to-peer access" in capsys.readouterr().out
 
 
 def test_serve_says_unknown_and_gives_no_command_for_unmodeled(serve_folder, capsys):

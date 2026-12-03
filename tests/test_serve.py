@@ -76,15 +76,106 @@ def test_weights_one_kv_head_at_tp2_replicates_and_vocab_is_padded():
     assert serve.weights_per_gpu(m, 2, 2) == 5390 * 2
 
 
+def test_weights_skip_a_stored_head_that_config_ties():
+    # Qwen3-1.7B stores lm_head.weight but ties it in config.json: vLLM
+    # shares the embedding and never loads the head, so drop one of the two
+    # equal vocab tensors (68,067,328 elements) from the tp 1 count above.
+    m = qwen(config={**QWEN_CONFIG, "tie_word_embeddings": True}, tied_embeddings=False)
+    assert serve.weights_per_gpu(m, 1, 2) == (496_129_920 - 68_067_328) * 2
+
+
 def test_kv_heads_per_gpu():
     assert serve.kv_heads_per_gpu(qwen(), 1) == 2
     assert serve.kv_heads_per_gpu(qwen(), 2) == 1
     assert serve.kv_heads_per_gpu(qwen(num_kv_heads=1), 2) == 1
 
 
+MIB = 2**20
+QWEN_MLP = {**QWEN_CONFIG, "intermediate_size": 4864}
+
+
+def test_profile_peak_tp1_cached_is_the_sampler():
+    # R = min(2048, 256) = 256 requests, V = 151936 (a multiple of 64).
+    #   logits [256, V] fp16 = 77,791,232 B, >= 20 MiB: 38 whole 2 MiB pages
+    #   hidden states [2048, 896] fp16 = 3,670,016 B; rows [256, 896] = 458,752 B
+    # Forward: 2048 * 2 * (3 * 4864 + 896 + 2 * 896) = 70,778,880 B, smaller.
+    m = qwen(config=QWEN_MLP)
+    setup = serve.ServeSetup(gpu_mem=GIB)
+    sampler = 38 * 2 * MIB + 3_670_016 + 458_752
+    assert serve.profile_peak(m, setup, 2, cached=True) == sampler
+    eager = serve.ServeSetup(gpu_mem=GIB, enforce_eager=True)
+    assert serve.profile_peak(m, eager, 2) == sampler
+
+
+def test_profile_peak_tp1_first_start_is_the_compile_copy():
+    # Embedding copy [V, 896] fp16 = 272,269,312 B -> 130 pages of 2 MiB,
+    # plus the embedding output [2048, 896] = 3,670,016 B.
+    m = qwen(config=QWEN_MLP)
+    setup = serve.ServeSetup(gpu_mem=GIB)
+    assert serve.profile_peak(m, setup, 2) == 130 * 2 * MIB + 3_670_016
+
+
+def test_profile_peak_tp2_is_the_gathered_logits():
+    # Shard [256, V/2] = 38,895,616 B -> 19 pages of 2 MiB; the gather buffer
+    # and the [256, V] copy, 38 pages each; plus the hidden states and rows.
+    # No compile term at tp 2.
+    m = qwen(config=QWEN_MLP)
+    setup = serve.ServeSetup(gpu_mem=GIB, tp=2)
+    expected = (19 + 2 * 38) * 2 * MIB + 3_670_016 + 458_752
+    assert serve.profile_peak(m, setup, 2) == expected
+
+
+def test_penalty_buffers_scale_with_max_num_seqs():
+    # 256 * (151936 counts + 4748 bitmask words) * 4 bytes
+    setup = serve.ServeSetup(gpu_mem=GIB)
+    assert serve.penalty_buffer_bytes(qwen(), setup) == 256 * (151_936 + 4_748) * 4
+    est = serve.estimate(qwen(), setup, dict.fromkeys(CONSTANT_NAMES, 0))
+    assert est.persistent == 256 * (151_936 + 4_748) * 4
+
+
+CONSTANT_NAMES = (
+    "context_bytes",
+    "persistent_bytes",
+    "cudagraph_base_bytes",
+    "cudagraph_per_graph_bytes",
+    "cudagraph_nccl_per_graph_bytes",
+)
+
+
+def test_cudagraph_count():
+    # max_num_seqs 256: sizes 1, 2, 4, 8..248 by 8, 256..512 by 16 = 51
+    # piecewise graphs, and the 35 sizes up to 256 get a full decode graph.
+    assert serve.cudagraph_count(serve.ServeSetup(gpu_mem=GIB)) == 51 + 35
+    # max_num_seqs 64: up to 128, 19 sizes, 11 of them up to 64.
+    assert (
+        serve.cudagraph_count(serve.ServeSetup(gpu_mem=GIB, max_num_seqs=64)) == 19 + 11
+    )
+    # 100 batched tokens cap the sizes at 100 and add 100: 1, 2, 4, 8..96, 100.
+    few = serve.ServeSetup(gpu_mem=GIB, max_num_batched_tokens=100)
+    assert serve.cudagraph_count(few) == 16 + 16
+    assert serve.cudagraph_count(serve.ServeSetup(gpu_mem=GIB, enforce_eager=True)) == 0
+
+
+def test_cudagraph_bytes_add_nccl_cost_only_without_p2p():
+    c = {
+        "cudagraph_base_bytes": 1000,
+        "cudagraph_per_graph_bytes": 10,
+        "cudagraph_nccl_per_graph_bytes": 5,
+    }
+    one = serve.ServeSetup(gpu_mem=GIB)
+    assert serve.cudagraph_bytes(one, c) == 1000 + 86 * 10
+    nccl = serve.ServeSetup(gpu_mem=GIB, tp=2)
+    assert serve.cudagraph_bytes(nccl, c) == 1000 + 86 * 15
+    p2p = serve.ServeSetup(gpu_mem=GIB, tp=2, p2p=True)
+    assert serve.cudagraph_bytes(p2p, c) == 1000 + 86 * 10
+    eager = serve.ServeSetup(gpu_mem=GIB, enforce_eager=True)
+    assert serve.cudagraph_bytes(eager, c) == 0
+
+
 @pytest.fixture
 def fixed_peak(monkeypatch):
-    monkeypatch.setattr(serve, "profile_peak", lambda *a: 7_740_160)
+    monkeypatch.setattr(serve, "profile_peak", lambda *a, **k: 7_740_160)
+    monkeypatch.setattr(serve, "penalty_buffer_bytes", lambda *a: 0)
 
 
 def test_estimate_tp1(fixed_peak):

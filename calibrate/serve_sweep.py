@@ -7,11 +7,13 @@ startup log, stop it, and append one line per run to the results file.
 
 vLLM logs, at VLLM_LOGGING_LEVEL=DEBUG, every number its KV cache budget is
 built from (determine_available_memory in vllm/v1/worker/gpu_worker.py):
-the weights it loaded, the memory profile, the CUDA graph estimate, and the
-KV cache size in tokens. The GiB numbers are rounded to 0.01 GiB; the token
-count is exact, so the KV cache memory is known to within one block. Runs
-already in the results file are skipped, --only runs just the named runs, and
---dry-run prints the commands.
+the weights it loaded, the memory profile, the CUDA graph estimate (as the
+utilization it is equivalent to, to 4 decimals), and the KV cache size in
+tokens. The GiB numbers are rounded to 0.01 GiB; the token count is exact, so
+the KV cache memory is known to within one block. Runs already in the results
+file are skipped, --only runs just the named runs, --dry-run prints the
+commands, and --reparse rereads the saved logs into the results file, for
+when PATTERNS changes.
 """
 
 import argparse
@@ -87,11 +89,21 @@ PATTERNS = {
         r"Initial free memory: ([\d.]+) GiB; Requested memory: ([\d.]+) \(util\), "
         r"([\d.]+) GiB"
     ),
-    # (first capture MiB, graphs, MiB per graph), one per CUDA graph mode
-    "cudagraph_mib": (
-        r"Estimated \w+ CUDA graph memory: ([\d.]+) MiB first-capture \+ "
-        r"\((\d+)-1\) × ([\d.]+) MiB per-graph"
+    # (utilization, the same without the CUDA graph estimate): the estimate
+    # is their difference times total memory (gpu_worker.py, V2 runner).
+    "cudagraph_util": (
+        r"--gpu-memory-utilization=([\d.]+) is equivalent to "
+        r"--gpu-memory-utilization=([\d.]+) without CUDA graph memory profiling"
     ),
+    # (actual, estimated) GiB, after the real capture
+    "graph_pool_gib": (
+        r"CUDA graph pool memory: ([\d.]+) GiB \(actual\), ([\d.]+) GiB \(estimated\)"
+    ),
+    # Present when the GPUs lack peer-to-peer access (custom_all_reduce.py).
+    "custom_allreduce_off": r"Custom allreduce is disabled",
+    "v2_runner": r"Using V2 Model Runner",
+    # Present when vLLM loads the compiled model from its cache (decorators.py).
+    "compile_cache_hit": r"Directly load AOT compilation",
     "available_kv_gib": r"Available KV cache memory: ([\d.]+) GiB",
     # (tokens, max_model_len, concurrency)
     "kv_cache": (
@@ -110,6 +122,19 @@ def parse(log: str) -> dict:
             for m in re.finditer(pattern, log)
         ]
     return out
+
+
+def reparse(results: str, work_dir: str) -> None:
+    """Replace each run's measured numbers with a fresh parse of its log."""
+    with open(results) as f:
+        lines = [json.loads(line) for line in f if line.strip()]
+    for line in lines:
+        with open(
+            os.path.join(work_dir, line["run"], "log.txt"), errors="replace"
+        ) as f:
+            line["measured"] = parse(f.read())
+    with open(results, "w") as f:
+        f.writelines(json.dumps(line) + "\n" for line in lines)
 
 
 def gpu_totals() -> list[int]:
@@ -204,7 +229,12 @@ def main():
     p.add_argument("--work-dir", required=True, help="per-run vLLM logs")
     p.add_argument("--only", nargs="+", metavar="RUN", help="run only these run ids")
     p.add_argument("--dry-run", action="store_true", help="print the commands only")
+    p.add_argument(
+        "--reparse", action="store_true", help="reread the saved logs, run nothing"
+    )
     args = p.parse_args()
+    if args.reparse:
+        return reparse(args.results, args.work_dir)
 
     runs = grid()
     unknown = set(args.only or []) - {run_id(*r) for r in runs}

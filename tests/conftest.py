@@ -15,7 +15,13 @@ def bare_theory(monkeypatch):
 @pytest.fixture(autouse=True)
 def bare_serving(monkeypatch):
     """Serving tests check the formulas, not whatever calibration.json holds."""
-    for name in ("CONTEXT_BYTES", "PERSISTENT_BYTES", "CUDAGRAPH_BYTES"):
+    for name in (
+        "CONTEXT_BYTES",
+        "PERSISTENT_BYTES",
+        "CUDAGRAPH_BASE_BYTES",
+        "CUDAGRAPH_PER_GRAPH_BYTES",
+        "CUDAGRAPH_NCCL_PER_GRAPH_BYTES",
+    ):
         monkeypatch.setattr(serve, name, 0)
 
 

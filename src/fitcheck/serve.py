@@ -9,8 +9,10 @@ sources in docs/memory-model.md, "Serving"):
 
 (determine_available_memory in vllm/v1/worker/gpu_worker.py,
 memory_profiling in vllm/utils/mem_utils.py, get_kv_cache_config_from_groups
-in vllm/v1/core/kv_cache_utils.py.) Only dense models whose every layer is
-full softmax attention are modeled.
+in vllm/v1/core/kv_cache_utils.py.) The profile run and the CUDA graph
+estimate are those of vLLM's V2 model runner (vllm/v1/worker/gpu/), the
+default in v0.32.0. Only dense models whose every layer is full softmax
+attention are modeled.
 """
 
 import math
@@ -44,13 +46,20 @@ _C = _serving_constants()
 # than what is still free (request_memory in vllm/v1/worker/utils.py).
 CONTEXT_BYTES = _C.get("context_bytes", 0)
 # Memory vLLM holds after its profile run besides the weights and the
-# buffers counted below: cuBLAS and Triton workspaces, kernels, allocator
-# rounding.
+# penalty buffers (penalty_buffer_bytes): the runner's input and request
+# buffers, the cuBLAS workspace, allocator rounding.
 PERSISTENT_BYTES = _C.get("persistent_bytes", 0)
 # vLLM's estimate of CUDA graph memory, taken from the budget before the KV
-# cache (profile_cudagraph_memory in gpu_model_runner.py). 0 with
-# --enforce-eager.
-CUDAGRAPH_BYTES = _C.get("cudagraph_bytes", 0)
+# cache (profile_cudagraph_memory in vllm/v1/worker/gpu/cudagraph_utils.py).
+# vLLM measures it by capturing the graphs once, so FitCheck fits it as a
+# base plus a cost per graph, and a further cost per graph when tensor
+# parallelism falls back to NCCL for its all-reduce. 0 with --enforce-eager.
+CUDAGRAPH_BASE_BYTES = _C.get("cudagraph_base_bytes", 0)
+CUDAGRAPH_PER_GRAPH_BYTES = _C.get("cudagraph_per_graph_bytes", 0)
+CUDAGRAPH_NCCL_PER_GRAPH_BYTES = _C.get("cudagraph_nccl_per_graph_bytes", 0)
+# vLLM's default ceiling on CUDA graph batch sizes, in tokens (1024 on
+# compute capability 10.x, which FitCheck doesn't distinguish yet).
+MAX_CAPTURE_SIZE = 512
 
 
 @dataclass(frozen=True)
@@ -65,6 +74,10 @@ class ServeSetup:
     kv_cache_dtype: str = "auto"  # "auto" is the model dtype
     block_size: int = 16
     enforce_eager: bool = False
+    # The GPUs have peer-to-peer access, so with tp > 1 vLLM uses its custom
+    # all-reduce. Without it (custom_all_reduce.py logs "Custom allreduce is
+    # disabled"), the all-reduce runs in NCCL and the CUDA graphs take more.
+    p2p: bool = False
 
     def __post_init__(self):
         if self.dtype not in DTYPE_BYTES:
@@ -86,8 +99,9 @@ class ServeEstimate:
     """Bytes per GPU unless named otherwise."""
 
     weights: int  # weights and the rotary cos/sin cache
-    persistent: int
-    profile_peak: int
+    persistent: int  # penalty buffers and the other buffers vLLM keeps
+    profile_peak: int  # on the first start, when vLLM compiles the model
+    cached_peak: int  # when vLLM loads the compiled model from its cache
     cudagraphs: int
     requested: int  # the gpu_memory_utilization budget
     kv_memory: int  # what is left for the KV cache, negative if nothing is
@@ -157,12 +171,20 @@ def weights_per_gpu(model: Model, tp: int, b: int) -> int:
     split it. Norms and row-parallel biases stay whole.
     """
     vocab = model.config.get("vocab_size")
-    padded = model.vocab_params
+    vocab_params = model.vocab_params
+    # A checkpoint can carry lm_head.weight although config.json ties it
+    # (Qwen3-1.7B): vLLM then shares the embedding and skips the stored head
+    # (load_weights in models/qwen3.py, skip_prefixes "lm_head.").
+    skipped = 0
+    if model.config.get("tie_word_embeddings") and not model.tied_embeddings:
+        skipped = vocab_params // 2
+        vocab_params -= skipped
+    padded = vocab_params
     if vocab:
         padded = padded * _pad(vocab, VOCAB_PADDING) // vocab
     kv_heads = kv_heads_per_gpu(model, tp)
     kv = model.kv_proj_params * kv_heads // model.num_kv_heads
-    split = model.num_params - model.vocab_params - model.kv_proj_params
+    split = model.num_params - skipped - vocab_params - model.kv_proj_params
     split -= model.replicated_params
     elements = split // tp + kv + model.replicated_params + padded // tp
     # One rotary cos/sin cache for the whole model, in the model dtype:
@@ -177,12 +199,14 @@ def weights_per_gpu(model: Model, tp: int, b: int) -> int:
 def estimate(
     model: Model, setup: ServeSetup, constants: dict | None = None
 ) -> ServeEstimate:
-    """constants: context_bytes, persistent_bytes, cudagraph_bytes to use
-    instead of the module's (`fitcheck calibrate` passes the ones it fits)."""
+    """constants: the module's CALIBRATE constants by their calibration.json
+    names, to use instead (`fitcheck calibrate` passes the ones it fits)."""
     c = constants or {
         "context_bytes": CONTEXT_BYTES,
         "persistent_bytes": PERSISTENT_BYTES,
-        "cudagraph_bytes": CUDAGRAPH_BYTES,
+        "cudagraph_base_bytes": CUDAGRAPH_BASE_BYTES,
+        "cudagraph_per_graph_bytes": CUDAGRAPH_PER_GRAPH_BYTES,
+        "cudagraph_nccl_per_graph_bytes": CUDAGRAPH_NCCL_PER_GRAPH_BYTES,
     }
     b = DTYPE_BYTES[setup.dtype]
     kv_b = b if setup.kv_cache_dtype == "auto" else DTYPE_BYTES[setup.kv_cache_dtype]
@@ -194,10 +218,11 @@ def estimate(
         )
 
     weights = weights_per_gpu(model, setup.tp, b)
+    persistent = c["persistent_bytes"] + penalty_buffer_bytes(model, setup)
     peak = profile_peak(model, setup, b)
-    graphs = 0 if setup.enforce_eager else c["cudagraph_bytes"]
+    graphs = cudagraph_bytes(setup, c)
     requested = math.ceil(setup.gpu_mem * setup.gpu_memory_utilization)
-    kv_memory = requested - weights - c["persistent_bytes"] - peak - graphs
+    kv_memory = requested - weights - persistent - peak - graphs
 
     # One page per layer per block: block_size tokens of K and V for this
     # GPU's heads (AttentionSpec.page_size_bytes in vllm/v1/kv_cache_interface.py).
@@ -206,8 +231,9 @@ def estimate(
     num_blocks = max(kv_memory, 0) // (per_token * setup.block_size)
     return ServeEstimate(
         weights=weights,
-        persistent=c["persistent_bytes"],
+        persistent=persistent,
         profile_peak=peak,
+        cached_peak=profile_peak(model, setup, b, cached=True),
         cudagraphs=graphs,
         requested=requested,
         kv_memory=kv_memory,
@@ -219,36 +245,90 @@ def estimate(
     )
 
 
-def profile_peak(model: Model, setup: ServeSetup, b: int) -> int:
-    """Transient memory of vLLM's startup profile run, above what stays
-    allocated after it: the larger of the sampler's and the forward pass's.
-    See "Serving" in docs/memory-model.md.
+def penalty_buffer_bytes(model: Model, setup: ServeSetup) -> int:
+    """The V2 sampler's penalty state, allocated whether or not a request
+    asks for penalties: output token counts [max_num_seqs, V] and a prompt
+    token bitmask [max_num_seqs, V/32], both int32, on every rank
+    (gpu/sample/penalties.py). 0.15 GiB at 256 sequences and Qwen's vocabulary."""
+    vocab = model.config.get("vocab_size", 0)
+    return setup.max_num_seqs * (vocab + -(-vocab // 32)) * 4
 
-    The profile run is one forward pass over max_num_batched_tokens tokens
-    split into R requests, then the sampler, twice, on each request's last
-    token (profile_run and _dummy_sampler_run in gpu_model_runner.py).
+
+def profile_peak(model: Model, setup: ServeSetup, b: int, cached: bool = False) -> int:
+    """Transient memory of vLLM's startup profile run, above what stays
+    allocated after it: the largest of the sampler's, the forward pass's and,
+    when vLLM compiles the model at TP=1 (not cached, not --enforce-eager),
+    the compile's. See "Serving" in docs/memory-model.md.
+
+    The V2 runner's profile run is one forward pass over max_num_batched_tokens
+    tokens split into R requests, then the sampler once on each request's last
+    token (profile_run and _dummy_sampler_run in vllm/v1/worker/gpu/model_runner.py).
     """
     t = setup.max_num_batched_tokens
     r = min(t, setup.max_num_seqs)
     h = model.hidden_size
-    vocab = model.config.get("vocab_size", 0)
-    padded = _pad(vocab, VOCAB_PADDING)
-    # Sampler, at random_sample's q. Every rank gathers the full logits
-    # (use_all_gather on CUDA), so this doesn't shrink with tp. Alive: the
-    # logits in the model dtype, then three fp32 [R, V] tensors: the fp32
-    # cast (Sampler.forward), softmax probs (forward_native) and q
-    # (random_sample). Top-k/top-p runs in place in Triton, without a sort.
-    # Also the forward's hidden states [T, h], the last-token rows [R, h] and
-    # their rand_like copy.
-    sampler = _alloc(r * padded * b) + 3 * _alloc(4 * r * vocab)
-    sampler += _alloc(t * h * b) + 2 * _alloc(r * h * b)
+    padded = _pad(model.config.get("vocab_size", 0), VOCAB_PADDING)
+    # Sampler. The logits [R, V] stay in the model dtype, and with default
+    # sampling parameters the sampler neither copies them nor runs top-k,
+    # top-p or softmax: Gumbel sampling allocates under 1 MiB
+    # (gpu/sample/sampler.py, gumbel.py). With tp > 1 each rank computes
+    # [R, V/tp] and all-gathers them into a [tp*R, V/tp] buffer, then copies
+    # that into [R, V], with the shard still alive (all_gather in
+    # base_device_communicator.py). Also alive: the forward's hidden states
+    # [T, h] and the last-token rows [R, h].
+    sampler = _alloc(t * h * b) + _alloc(r * h * b)
+    if setup.tp == 1:
+        sampler += _alloc(r * padded * b)
+    else:
+        sampler += _alloc(r * padded // setup.tp * b) + 2 * _alloc(r * padded * b)
     # Forward, in the MLP of a layer, as torch.compile runs it: gate_up
     # [T, 2I/tp], the SiLU-and-mul output [T, I/tp], the attention output
     # [T, q/tp] and two residuals [T, h]. Inferred from the graph, not traced.
     inter = model.config.get("intermediate_size", 0)
     q = model.num_heads * model.head_dim
     forward = t * b * ((3 * inter + q) // setup.tp + 2 * h)
-    return max(sampler, forward)
+    peak = max(sampler, forward)
+    if cached or setup.enforce_eager or setup.tp > 1:
+        return peak
+    # Compile. On Kaggle's T4s, every TP=1 run that compiled peaked at one
+    # copy of the embedding [V, h] plus the embedding output [T, h]; runs that
+    # loaded the compiled model from vLLM's cache, ran eagerly, or used TP=2
+    # didn't (calibrate/results/2026-12-02-serve). Measured, not traced: which
+    # step makes the copy is not known yet.
+    return max(peak, _alloc(padded * h * b) + _alloc(t * h * b))
+
+
+def cudagraph_count(setup: ServeSetup) -> int:
+    """CUDA graphs vLLM captures: one piecewise graph per capture size, and
+    a full decode graph per capture size up to max_num_seqs.
+
+    Capture sizes are 1, 2, 4, then steps of 8 below 256 and steps of 16 from
+    256, up to min(2 x max_num_seqs, 512, max_num_batched_tokens), plus
+    max_num_batched_tokens and max_num_seqs when they are within it
+    (_set_cudagraph_sizes in vllm/config/vllm.py; full decode graphs in
+    CudaGraphManager._init_candidates, gpu/cudagraph_utils.py). Full decode
+    graphs need an attention backend that supports them, as TRITON_ATTN on a
+    T4 does.
+    """
+    if setup.enforce_eager:
+        return 0
+    t, seqs = setup.max_num_batched_tokens, setup.max_num_seqs
+    top = min(2 * seqs, MAX_CAPTURE_SIZE, t)
+    sizes = {s for s in (1, 2, 4) if s <= top}
+    sizes |= set(range(8, min(top + 1, 256), 8)) | set(range(256, top + 1, 16))
+    sizes |= {s for s in (t, seqs) if s <= top}
+    return len(sizes) + sum(s <= seqs for s in sizes)
+
+
+def cudagraph_bytes(setup: ServeSetup, c: dict) -> int:
+    """vLLM's CUDA graph estimate per GPU, taken from the KV cache budget."""
+    n = cudagraph_count(setup)
+    if n == 0:
+        return 0
+    per_graph = c["cudagraph_per_graph_bytes"]
+    if setup.tp > 1 and not setup.p2p:
+        per_graph += c["cudagraph_nccl_per_graph_bytes"]
+    return c["cudagraph_base_bytes"] + n * per_graph
 
 
 def _alloc(n: int) -> int:

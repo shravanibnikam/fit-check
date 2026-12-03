@@ -259,6 +259,11 @@ def serve_main(argv: list[str]) -> None:
     parser.add_argument("--max-num-seqs", type=int, default=256)
     parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
     parser.add_argument("--enforce-eager", action="store_true", help="no CUDA graphs")
+    parser.add_argument(
+        "--p2p",
+        action="store_true",
+        help="the GPUs have peer-to-peer access, so vLLM uses its custom all-reduce",
+    )
     args = parser.parse_args(argv)
     try:
         setup = serve.ServeSetup(
@@ -271,6 +276,7 @@ def serve_main(argv: list[str]) -> None:
             dtype=args.dtype,
             kv_cache_dtype=args.kv_cache_dtype,
             enforce_eager=args.enforce_eager,
+            p2p=args.p2p,
         )
         config, tensors = hub.load(args.model, revision=args.revision)
         model = from_config(args.model, config, tensors)
@@ -304,6 +310,19 @@ def serve_main(argv: list[str]) -> None:
         f"{est.max_model_len:,} tokens at once."
     )
     print(f"Longest context that fits: {est.max_fitting_len:,} tokens.")
+    if est.profile_peak > est.cached_peak:
+        print(
+            "This is the first start, when vLLM compiles the model. A start that "
+            "loads it from vLLM's compile cache leaves "
+            f"{(est.profile_peak - est.cached_peak) / GIB:.2f} GiB more for the KV cache."
+        )
+    if setup.tp > 1 and not setup.enforce_eager:
+        how = (
+            "with peer-to-peer access (vLLM's custom all-reduce)"
+            if setup.p2p
+            else "without peer-to-peer access (NCCL all-reduce; --p2p if they have it)"
+        )
+        print(f"CUDA graphs assume GPUs {how}.")
     gaps = serve.unmodeled(model)
     for reason in gaps:
         print(f"Not modeled: {reason}.")
