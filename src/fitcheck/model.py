@@ -200,6 +200,12 @@ def _is_loaded(name: str, cfg: dict) -> bool:
     # (_keys_to_ignore_on_load_unexpected in modeling_qwen3_5.py).
     if name.startswith("model.visual."):
         return False
+    # A checkpoint can store lm_head.weight although config.json ties it to the
+    # embedding (Qwen3-1.7B). transformers then shares one parameter
+    # (PreTrainedModel.tie_weights, _tied_weights_keys in modeling_qwen3.py), and
+    # vLLM skips the stored head (load_weights in vllm/model_executor/models/qwen3.py).
+    if cfg.get("tie_word_embeddings") and name.endswith("lm_head.weight"):
+        return False
     # Gemma 4 layers that reuse an earlier layer's K/V have no K/V weights, but
     # checkpoints such as gemma-4-E2B still ship them (Gemma4TextModel.__init__).
     shared = cfg.get("num_kv_shared_layers") or 0

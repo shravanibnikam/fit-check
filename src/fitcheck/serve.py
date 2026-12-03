@@ -172,19 +172,12 @@ def weights_per_gpu(model: Model, tp: int, b: int) -> int:
     """
     vocab = model.config.get("vocab_size")
     vocab_params = model.vocab_params
-    # A checkpoint can carry lm_head.weight although config.json ties it
-    # (Qwen3-1.7B): vLLM then shares the embedding and skips the stored head
-    # (load_weights in models/qwen3.py, skip_prefixes "lm_head.").
-    skipped = 0
-    if model.config.get("tie_word_embeddings") and not model.tied_embeddings:
-        skipped = vocab_params // 2
-        vocab_params -= skipped
     padded = vocab_params
     if vocab:
         padded = padded * _pad(vocab, VOCAB_PADDING) // vocab
     kv_heads = kv_heads_per_gpu(model, tp)
     kv = model.kv_proj_params * kv_heads // model.num_kv_heads
-    split = model.num_params - skipped - vocab_params - model.kv_proj_params
+    split = model.num_params - vocab_params - model.kv_proj_params
     split -= model.replicated_params
     elements = split // tp + kv + model.replicated_params + padded // tp
     # One rotary cos/sin cache for the whole model, in the model dtype:

@@ -76,14 +76,6 @@ def test_weights_one_kv_head_at_tp2_replicates_and_vocab_is_padded():
     assert serve.weights_per_gpu(m, 2, 2) == 5390 * 2
 
 
-def test_weights_skip_a_stored_head_that_config_ties():
-    # Qwen3-1.7B stores lm_head.weight but ties it in config.json: vLLM
-    # shares the embedding and never loads the head, so drop one of the two
-    # equal vocab tensors (68,067,328 elements) from the tp 1 count above.
-    m = qwen(config={**QWEN_CONFIG, "tie_word_embeddings": True}, tied_embeddings=False)
-    assert serve.weights_per_gpu(m, 1, 2) == (496_129_920 - 68_067_328) * 2
-
-
 def test_kv_heads_per_gpu():
     assert serve.kv_heads_per_gpu(qwen(), 1) == 2
     assert serve.kv_heads_per_gpu(qwen(), 2) == 1
@@ -406,3 +398,11 @@ def test_from_config_counts_serving_tensors():
     assert m.kv_proj_params == 32 + 4 + 32 + 4
     assert m.vocab_params == 800 + 800
     assert m.replicated_params == 8 + 8 + 8 + 8 + 8
+    assert not m.tied_embeddings
+
+    # config.json ties the head (Qwen3-1.7B) although the checkpoint stores
+    # it: transformers and vLLM keep one shared tensor, so the head is dropped.
+    tied = from_config("t", {**cfg, "tie_word_embeddings": True}, tensors)
+    assert tied.tied_embeddings
+    assert tied.vocab_params == 800
+    assert tied.num_params == m.num_params - 800
