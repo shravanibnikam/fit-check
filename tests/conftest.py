@@ -3,13 +3,26 @@ import struct
 
 import pytest
 
-from fitcheck import estimate
+from fitcheck import estimate, serve
 
 
 @pytest.fixture(autouse=True)
 def bare_theory(monkeypatch):
     """Exact-byte tests check the formulas, not whatever calibration.json holds."""
     monkeypatch.setattr(estimate, "CUDA_CONTEXT_BYTES", 0)
+
+
+@pytest.fixture(autouse=True)
+def bare_serving(monkeypatch):
+    """Serving tests check the formulas, not whatever calibration.json holds."""
+    for name in (
+        "CONTEXT_BYTES",
+        "PERSISTENT_BYTES",
+        "CUDAGRAPH_BASE_BYTES",
+        "CUDAGRAPH_PER_GRAPH_BYTES",
+        "CUDAGRAPH_NCCL_PER_GRAPH_BYTES",
+    ):
+        monkeypatch.setattr(serve, name, 0)
 
 
 @pytest.fixture

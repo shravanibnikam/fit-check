@@ -67,5 +67,68 @@
       "torch": "2.14.1+cu126",
       "all_match": true
     }
+  },
+  "serving": {
+    "context_bytes": 109730857,
+    "persistent_bytes": 135945441,
+    "cudagraph_base_bytes": 57062230,
+    "cudagraph_per_graph_bytes": 3327312,
+    "cudagraph_nccl_per_graph_bytes": 6372594,
+    "kv_error": {
+      "median_abs_error": 0.0034,
+      "max_abs_error": 0.0174,
+      "within_target": 21,
+      "runs": 21,
+      "per_model": {
+        "Qwen/Qwen2.5-0.5B": {
+          "median_abs_error": 0.0027,
+          "max_abs_error": 0.0085,
+          "within_target": 7,
+          "runs": 7
+        },
+        "Qwen/Qwen2.5-1.5B": {
+          "median_abs_error": 0.0143,
+          "max_abs_error": 0.0174,
+          "within_target": 7,
+          "runs": 7
+        },
+        "Qwen/Qwen3-1.7B": {
+          "median_abs_error": 0.003,
+          "max_abs_error": 0.0055,
+          "within_target": 7,
+          "runs": 7
+        }
+      }
+    },
+    "provenance": {
+      "fitted": "2026-12-03",
+      "results_file": "serve_results.jsonl",
+      "results_sha256": "c59c4d4614ada66039dadf238d0d889b51c08c0ee4838f0ae72518cbb950cc72",
+      "runs": 21,
+      "valid_runs": 21,
+      "models": [
+        "Qwen/Qwen2.5-0.5B",
+        "Qwen/Qwen2.5-1.5B",
+        "Qwen/Qwen3-1.7B"
+      ],
+      "vllm": [
+        "0.32.0"
+      ],
+      "torch": [
+        "2.13.0+cu130"
+      ],
+      "cuda": [
+        "13.0"
+      ],
+      "triton": [
+        "3.7.1"
+      ],
+      "gpu": [
+        "Tesla T4"
+      ],
+      "driver": [
+        "580.178.04"
+      ]
+    }
   }
 }

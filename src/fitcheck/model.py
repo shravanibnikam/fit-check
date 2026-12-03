@@ -57,6 +57,13 @@ class Model:
     largest_param: int = 0
     embedding_params: int = 0
     tied_embeddings: bool = False
+    # For vLLM's tensor-parallel split (serve.py), in elements: the K/V
+    # projections, which are replicated when there are fewer KV heads than
+    # GPUs; the embedding and an untied output head, which are padded and
+    # split by vocabulary; and the tensors every GPU keeps whole.
+    kv_proj_params: int = 0
+    vocab_params: int = 0
+    replicated_params: int = 0
 
 
 def from_config(name: str, config: dict, tensors: dict[str, dict]) -> Model:
@@ -120,6 +127,34 @@ def from_config(name: str, config: dict, tensors: dict[str, dict]) -> Model:
         ),
         # A tied head has no lm_head tensor of its own in the checkpoint.
         tied_embeddings=not any(k.endswith("lm_head.weight") for k in loaded),
+        kv_proj_params=sum(
+            math.prod(v["shape"])
+            for k, v in loaded.items()
+            if k.rsplit(".", 2)[-2:-1] in (["k_proj"], ["v_proj"])
+        ),
+        vocab_params=sum(
+            math.prod(v["shape"])
+            for k, v in loaded.items()
+            if k.endswith(("embed_tokens.weight", "lm_head.weight"))
+        ),
+        replicated_params=sum(
+            math.prod(v["shape"]) for k, v in loaded.items() if _replicated(k)
+        ),
+    )
+
+
+def _replicated(name: str) -> bool:
+    """True for tensors vLLM keeps whole on every tensor-parallel rank.
+
+    Norm weights are plain parameters (RMSNorm in layernorm.py). A
+    RowParallelLinear splits its weight's input dimension but keeps the whole
+    bias, added once after the all-reduce (linear.py in vLLM v0.32.0).
+    """
+    parts = name.split(".")
+    if len(parts) < 2:
+        return False
+    return "norm" in parts[-2] or (
+        parts[-1] == "bias" and parts[-2] in ("o_proj", "down_proj")
     )
 
 

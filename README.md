@@ -1,6 +1,6 @@
 # FitCheck
 
-FitCheck estimates how much GPU memory fine-tuning a Hugging Face LLM takes on a given setup, shows where it goes, and writes a DeepSpeed config for the cheapest setup that fits. It reads only `config.json` and the safetensors headers, a few KB per file fetched with HTTP range requests. It never downloads the weights.
+FitCheck estimates how much GPU memory fine-tuning a Hugging Face LLM takes on a given setup, shows where it goes, and writes a DeepSpeed config for the cheapest setup that fits. For serving, it estimates vLLM's KV cache capacity and writes the `vllm serve` command. It reads only `config.json` and the safetensors headers, a few KB per file fetched with HTTP range requests. It never downloads the weights.
 
 ## What it does today
 
@@ -13,7 +13,7 @@ It estimates the training peak per GPU:
 
 Activation formulas cover Llama 3 and other Llama-architecture models (also Mistral and Qwen2, including their sliding-window layers), Gemma 4 (E2B, E4B, 12B, 31B) and Qwen3.5 (0.8B to 27B, and Qwen3.8-27B). Other architectures, including mixture-of-experts models, get model states only.
 
-When a model uses something FitCheck doesn't model yet (mixture-of-experts layers, MLA attention, a quantized checkpoint, or an architecture without an activation formula), the output says so, and the verdict is "unknown" unless the part it counts already exceeds the GPU. With LoRA, it also lists the layers that lack any of q_proj, k_proj, v_proj or o_proj. The formulas count the tensors PyTorch keeps for backward, and `scripts/saved_tensors.py` checks them against autograd byte for byte. The estimate is of the peak memory PyTorch allocates, plus the CUDA context. The target is within 2% of measured `max_memory_allocated`; reserved memory is reported but not used, because DeepSpeed leaves freed blocks in PyTorch's cache and PyTorch frees them before it raises an OOM. Measured on Kaggle's 2x T4 (Qwen2.5-0.5B and 1.5B, DeepSpeed ZeRO 0-3, offload, LoRA, checkpointing, eager attention), the prediction is within 2% on 33 of 35 runs, median 0.8% and worst 3.4% (both misses at sequence length 512), and the fits verdict was right on all 40 runs that finished or ran out of GPU memory. The 1.5B runs with optimizer offload could not be measured: they need more than Kaggle's 31 GB of host RAM. The runs are in `calibrate/results/`. vLLM serving estimates are planned.
+When a model uses something FitCheck doesn't model yet (mixture-of-experts layers, MLA attention, a quantized checkpoint, or an architecture without an activation formula), the output says so, and the verdict is "unknown" unless the part it counts already exceeds the GPU. With LoRA, it also lists the layers that lack any of q_proj, k_proj, v_proj or o_proj. The formulas count the tensors PyTorch keeps for backward, and `scripts/saved_tensors.py` checks them against autograd byte for byte. The estimate is of the peak memory PyTorch allocates, plus the CUDA context. The target is within 2% of measured `max_memory_allocated`; reserved memory is reported but not used, because DeepSpeed leaves freed blocks in PyTorch's cache and PyTorch frees them before it raises an OOM. Measured on Kaggle's 2x T4 (Qwen2.5-0.5B and 1.5B, DeepSpeed ZeRO 0-3, offload, LoRA, checkpointing, eager attention), the prediction is within 2% on 33 of 35 runs, median 0.8% and worst 3.4% (both misses at sequence length 512), and the fits verdict was right on all 40 runs that finished or ran out of GPU memory. The 1.5B runs with optimizer offload could not be measured: they need more than Kaggle's 31 GB of host RAM. The runs are in `calibrate/results/`.
 
 ## Usage
 
@@ -81,6 +81,39 @@ The order is offload first, then checkpointing, then a higher ZeRO stage. It is 
 
 The formulas, their sources and the known gaps are in [docs/memory-model.md](docs/memory-model.md).
 
+## Serving with vLLM
+
+`fitcheck serve` follows how vLLM v0.32.0 sizes its KV cache at startup: a share of the GPU's total memory (`--gpu-memory-utilization`, default 0.92), minus the weights split by tensor parallelism, vLLM's other buffers (mostly the sampler's penalty state, sized by `--max-num-seqs`), the peak of its startup profile run (the logits, or on the first start a copy of the embedding while it compiles the model), and its CUDA graph estimate. It follows vLLM's V2 model runner, the default in v0.32.0. It prints the KV cache in tokens and in full-length sequences as vLLM logs them, the longest context that fits, and the `vllm serve` command:
+
+```
+$ uv run fitcheck serve Qwen/Qwen2.5-0.5B --gpu-mem 14.56 --dtype fp16 --max-model-len 32768
+Qwen/Qwen2.5-0.5B: 494.0M params, 24 layers, hidden 896, 14 heads (2 KV) of 64
+vLLM serving, fp16 on 1 GPU(s) of 14.56 GiB, gpu_memory_utilization 0.92, max_num_seqs 256, max_num_batched_tokens 2048
+
+Per GPU                      GiB
+  budget (0.92 x 14.56)     13.40
+  weights                    0.92
+  other buffers              0.28
+  profile run peak           0.26
+  CUDA graphs                0.32
+  KV cache                  11.62
+
+KV cache: 12,288 bytes per token per GPU, 1,015,200 tokens, 30.98 sequences of 32,768 tokens at once.
+Longest context that fits: 1,015,184 tokens.
+This is the first start, when vLLM compiles the model. A start that loads it from vLLM's compile cache leaves 0.18 GiB more for the KV cache.
+max_model_len 32,768 fits: yes
+Calibrated against vLLM 0.32.0 on Tesla T4: KV cache memory within 1.7% on 21 runs. Other GPUs and versions are extrapolated.
+
+vllm serve Qwen/Qwen2.5-0.5B \
+    --dtype half \
+    --max-model-len 32768 \
+    --gpu-memory-utilization 0.92 \
+    --max-num-seqs 256 \
+    --max-num-batched-tokens 2048
+```
+
+Options: `--gpus` (tensor-parallel size), `--gpu-mem` (required: total GiB per GPU as `torch.cuda.mem_get_info()` reports it, 14.56 for a T4), `--dtype {bf16,fp16,fp32}`, `--kv-cache-dtype`, `--max-model-len` (default: the model's `max_position_embeddings`), `--gpu-memory-utilization`, `--max-num-seqs` (default 256), `--max-num-batched-tokens` (default 2048, `vllm serve`'s default on GPUs under 70 GiB), `--enforce-eager`, `--p2p` (the GPUs have peer-to-peer access, so vLLM's custom all-reduce replaces NCCL and CUDA graphs take less; off by default, the safer assumption), `--revision`. A T4 has no bf16, so serve in fp16 there; fp8 KV cache needs a newer GPU. Only dense models with full attention in every layer are modeled (Llama, Mistral without a sliding window, Qwen2, Qwen3). For Gemma 4, Qwen3.5, mixture-of-experts and sliding-window models the verdict is "unknown" and no command is written. Measured on Kaggle's 2x T4 (vLLM 0.32.0; Qwen2.5-0.5B, Qwen2.5-1.5B and Qwen3-1.7B; 21 runs varying TP, utilization, batched tokens, sequences, eager mode and context length), the predicted KV cache is within 2% of what vLLM allocated on every run, median 0.3% and worst 1.7%. The runs are in `calibrate/results/2026-12-02-serve/`; `docs/memory-model.md` has the derivation.
+
 ## Development
 
 The `fitcheck` package has no runtime dependencies, so it can run in the browser via Pyodide later.
@@ -105,6 +138,16 @@ uv run fitcheck calibrate calibrate/results/results.jsonl
 
 A smoke run pushes a copy of the notebook with `SMOKE = True`: the environment checks, the DeepSpeed op build, both saved-tensor checks and 2 sweep runs.
 
-It prints predicted against measured allocated memory for every run, with reserved memory for information, and writes `src/fitcheck/calibration.json`. It won't fit until the CUDA saved-tensor check in `calibrate/results/saved_tensors_cuda.json` matches.
+The serving calibration has its own notebook and kernel, because vLLM 0.32.0 pins torch 2.13.0. It starts `vllm serve` for 21 setups of Qwen2.5-0.5B, Qwen2.5-1.5B and Qwen3-1.7B and reads vLLM's own memory numbers from its debug log:
+
+```
+kaggle kernels push -p calibrate/kaggle-serve
+kaggle kernels output shravanibnikam/fitcheck-serving -p calibrate/results
+uv run fitcheck calibrate calibrate/results/serve_results.jsonl
+```
+
+The notebook keeps every run's vLLM log in `serve_runs/`. When the log patterns in `calibrate/serve_sweep.py` change, `python calibrate/serve_sweep.py --reparse --results serve_results.jsonl --work-dir serve_runs` rereads them without another GPU run. Set `SMOKE = True` in the notebook for a 2-run smoke test.
+
+For training runs, `fitcheck calibrate` prints predicted against measured allocated memory for every run, with reserved memory for information, and writes `src/fitcheck/calibration.json`. It won't fit until the CUDA saved-tensor check in `calibrate/results/saved_tensors_cuda.json` matches.
 
 The `check` group installs torch, transformers and peft for the saved-tensor check only. CI doesn't install it. The `deepspeed` group installs DeepSpeed 0.19.9 and CPU-only torch, and a separate CI job runs the tests with it.

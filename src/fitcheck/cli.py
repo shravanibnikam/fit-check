@@ -1,11 +1,11 @@
 """Command line: fitcheck MODEL [options], fitcheck recommend MODEL [options],
-or fitcheck calibrate RESULTS."""
+fitcheck serve MODEL [options], or fitcheck calibrate RESULTS."""
 
 import argparse
 import json
 import sys
 
-from fitcheck import hub, recommend
+from fitcheck import hub, recommend, serve
 from fitcheck.estimate import CALIBRATION, DTYPE_BYTES, Setup, estimate, unmodeled
 from fitcheck.model import LORA_TARGETS, from_config
 
@@ -20,6 +20,8 @@ def main(argv: list[str] | None = None) -> None:
         return calibrate.main(argv[1:])
     if argv[:1] == ["recommend"]:
         return recommend_main(argv[1:])
+    if argv[:1] == ["serve"]:
+        return serve_main(argv[1:])
     parser = argparse.ArgumentParser(
         prog="fitcheck",
         description="Estimate per-GPU training memory for a Hugging Face model.",
@@ -227,6 +229,144 @@ def recommend_main(argv: list[str]) -> None:
             f"{lib} {'/'.join(prov[lib])}" for lib in ("torch", "deepspeed")
         )
         print(f"The estimate holds for the calibrated versions: {versions}.")
+
+
+def serve_main(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(
+        prog="fitcheck serve",
+        description="Estimate vLLM's KV cache capacity per GPU and write the "
+        "vllm serve command.",
+    )
+    parser.add_argument("model", help="Hub model id (org/name) or a local folder")
+    parser.add_argument("--revision", default="main", help="Hub branch, tag or commit")
+    parser.add_argument(
+        "--gpus", type=int, default=1, help="--tensor-parallel-size (default 1)"
+    )
+    parser.add_argument(
+        "--gpu-mem",
+        type=float,
+        required=True,
+        help="total memory per GPU in GiB, as torch.cuda.mem_get_info reports it",
+    )
+    parser.add_argument("--dtype", default="bf16", choices=sorted(serve.DTYPE_BYTES))
+    parser.add_argument(
+        "--kv-cache-dtype", default="auto", choices=["auto", *sorted(serve.DTYPE_BYTES)]
+    )
+    parser.add_argument(
+        "--max-model-len", type=int, help="default: the model's max_position_embeddings"
+    )
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.92)
+    parser.add_argument("--max-num-seqs", type=int, default=256)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
+    parser.add_argument("--enforce-eager", action="store_true", help="no CUDA graphs")
+    parser.add_argument(
+        "--p2p",
+        action="store_true",
+        help="the GPUs have peer-to-peer access, so vLLM uses its custom all-reduce",
+    )
+    args = parser.parse_args(argv)
+    try:
+        setup = serve.ServeSetup(
+            gpu_mem=round(args.gpu_mem * GIB),
+            tp=args.gpus,
+            gpu_memory_utilization=args.gpu_memory_utilization,
+            max_model_len=args.max_model_len,
+            max_num_seqs=args.max_num_seqs,
+            max_num_batched_tokens=args.max_num_batched_tokens,
+            dtype=args.dtype,
+            kv_cache_dtype=args.kv_cache_dtype,
+            enforce_eager=args.enforce_eager,
+            p2p=args.p2p,
+        )
+        config, tensors = hub.load(args.model, revision=args.revision)
+        model = from_config(args.model, config, tensors)
+        est = serve.estimate(model, setup)
+    except (ValueError, OSError) as err:
+        sys.exit(f"fitcheck: {err}")
+
+    _print_model(model)
+    print(
+        f"vLLM serving, {args.dtype} on {args.gpus} GPU(s) of {args.gpu_mem:g} GiB, "
+        f"gpu_memory_utilization {args.gpu_memory_utilization:g}, "
+        f"max_num_seqs {args.max_num_seqs}, "
+        f"max_num_batched_tokens {args.max_num_batched_tokens}"
+    )
+    print()
+    print("Per GPU                      GiB")
+    rows = [
+        (f"budget ({args.gpu_memory_utilization:g} x {args.gpu_mem:g})", est.requested),
+        ("weights", est.weights),
+        ("other buffers", est.persistent),
+        ("profile run peak", est.profile_peak),
+        ("CUDA graphs", est.cudagraphs),
+        ("KV cache", est.kv_memory),
+    ]
+    for label, value in rows:
+        print(f"  {label:<24}{value / GIB:>7.2f}")
+    print()
+    print(
+        f"KV cache: {est.kv_bytes_per_token:,} bytes per token per GPU, "
+        f"{est.tokens:,} tokens, {est.max_concurrency:.2f} sequences of "
+        f"{est.max_model_len:,} tokens at once."
+    )
+    print(f"Longest context that fits: {est.max_fitting_len:,} tokens.")
+    if est.profile_peak > est.cached_peak:
+        print(
+            "This is the first start, when vLLM compiles the model. A start that "
+            "loads it from vLLM's compile cache leaves "
+            f"{(est.profile_peak - est.cached_peak) / GIB:.2f} GiB more for the KV cache."
+        )
+    if setup.tp > 1 and not setup.enforce_eager:
+        how = (
+            "with peer-to-peer access (vLLM's custom all-reduce)"
+            if setup.p2p
+            else "without peer-to-peer access (NCCL all-reduce; --p2p if they have it)"
+        )
+        print(f"CUDA graphs assume GPUs {how}.")
+    gaps = serve.unmodeled(model)
+    for reason in gaps:
+        print(f"Not modeled: {reason}.")
+    # vLLM refuses to start if the budget is more than is free at startup.
+    starts = est.context + est.requested <= setup.gpu_mem
+    if not starts:
+        print(
+            "vLLM won't start: the budget is more than the memory still free "
+            "after the CUDA context. Lower --gpu-memory-utilization."
+        )
+    # Unlike training, what is not modeled here can go either way: a sliding
+    # window needs fewer blocks per sequence, MLA a different page size.
+    if gaps:
+        fits = "unknown, because of what is listed above"
+    else:
+        fits = "yes" if starts and est.fits else "no"
+    print(f"max_model_len {est.max_model_len:,} fits: {fits}")
+    _print_serve_calibration()
+    # No command when the numbers can't be trusted or nothing fits.
+    if gaps or not starts or est.max_fitting_len == 0:
+        return
+    length = min(est.max_model_len, est.max_fitting_len)
+    print()
+    if not est.fits:
+        print(f"The longest context that fits instead, {length:,} tokens:")
+    print(serve.command(args.model, setup, length))
+
+
+def _print_serve_calibration() -> None:
+    cal = (CALIBRATION or {}).get("serving")
+    if cal:
+        prov = cal["provenance"]
+        err = cal["kv_error"]["max_abs_error"]
+        print(
+            f"Calibrated against vLLM {', '.join(prov['vllm'])} on "
+            f"{', '.join(prov['gpu'])}: KV cache memory within {err:.1%} on "
+            f"{cal['kv_error']['runs']} runs. Other GPUs and versions are "
+            "extrapolated."
+        )
+    else:
+        print(
+            "Not yet calibrated against vLLM: CUDA graphs and vLLM's other "
+            "buffers count as 0, so the KV cache is overestimated."
+        )
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
