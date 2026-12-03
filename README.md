@@ -83,7 +83,7 @@ The formulas, their sources and the known gaps are in [docs/memory-model.md](doc
 
 ## Serving with vLLM
 
-`fitcheck serve` follows how vLLM v0.32.0 sizes its KV cache at startup: a share of the GPU's total memory (`--gpu-memory-utilization`, default 0.92), minus the weights split by tensor parallelism, the peak of vLLM's startup profile run (mostly the sampler's fp32 copies of the logits), vLLM's other buffers and its CUDA graphs. It prints the KV cache in tokens and in full-length sequences as vLLM logs them, the longest context that fits, and the `vllm serve` command:
+`fitcheck serve` follows how vLLM v0.32.0 sizes its KV cache at startup: a share of the GPU's total memory (`--gpu-memory-utilization`, default 0.92), minus the weights split by tensor parallelism, vLLM's other buffers (mostly the sampler's penalty state, sized by `--max-num-seqs`), the peak of its startup profile run (the logits, or on the first start a copy of the embedding while it compiles the model), and its CUDA graph estimate. It follows vLLM's V2 model runner, the default in v0.32.0. It prints the KV cache in tokens and in full-length sequences as vLLM logs them, the longest context that fits, and the `vllm serve` command:
 
 ```
 $ uv run fitcheck serve Qwen/Qwen2.5-0.5B --gpu-mem 14.56 --dtype fp16 --max-model-len 32768
@@ -93,15 +93,16 @@ vLLM serving, fp16 on 1 GPU(s) of 14.56 GiB, gpu_memory_utilization 0.92, max_nu
 Per GPU                      GiB
   budget (0.92 x 14.56)     13.40
   weights                    0.92
-  other buffers              0.00
-  profile run peak           0.52
-  CUDA graphs                0.00
-  KV cache                  11.95
+  other buffers              0.28
+  profile run peak           0.26
+  CUDA graphs                0.32
+  KV cache                  11.62
 
-KV cache: 12,288 bytes per token per GPU, 1,044,480 tokens, 31.88 sequences of 32,768 tokens at once.
-Longest context that fits: 1,044,464 tokens.
+KV cache: 12,288 bytes per token per GPU, 1,015,200 tokens, 30.98 sequences of 32,768 tokens at once.
+Longest context that fits: 1,015,184 tokens.
+This is the first start, when vLLM compiles the model. A start that loads it from vLLM's compile cache leaves 0.18 GiB more for the KV cache.
 max_model_len 32,768 fits: yes
-Not yet calibrated against vLLM: CUDA graphs and vLLM's other buffers count as 0, so the KV cache is overestimated.
+Calibrated against vLLM 0.32.0 on Tesla T4: KV cache memory within 1.7% on 21 runs. Other GPUs and versions are extrapolated.
 
 vllm serve Qwen/Qwen2.5-0.5B \
     --dtype half \
@@ -111,7 +112,7 @@ vllm serve Qwen/Qwen2.5-0.5B \
     --max-num-batched-tokens 2048
 ```
 
-Options: `--gpus` (tensor-parallel size), `--gpu-mem` (required: total GiB per GPU as `torch.cuda.mem_get_info()` reports it, 14.56 for a T4), `--dtype {bf16,fp16,fp32}`, `--kv-cache-dtype`, `--max-model-len` (default: the model's `max_position_embeddings`), `--gpu-memory-utilization`, `--max-num-seqs` (default 256), `--max-num-batched-tokens` (default 2048, `vllm serve`'s default on GPUs under 70 GiB), `--enforce-eager`, `--revision`. A T4 has no bf16, so serve in fp16 there; fp8 KV cache needs a newer GPU. Only dense models with full attention in every layer are modeled (Llama, Mistral without a sliding window, Qwen2, Qwen3). For Gemma 4, Qwen3.5, mixture-of-experts and sliding-window models the verdict is "unknown" and no command is written. CUDA graphs and vLLM's other buffers are calibration constants that are not fitted yet.
+Options: `--gpus` (tensor-parallel size), `--gpu-mem` (required: total GiB per GPU as `torch.cuda.mem_get_info()` reports it, 14.56 for a T4), `--dtype {bf16,fp16,fp32}`, `--kv-cache-dtype`, `--max-model-len` (default: the model's `max_position_embeddings`), `--gpu-memory-utilization`, `--max-num-seqs` (default 256), `--max-num-batched-tokens` (default 2048, `vllm serve`'s default on GPUs under 70 GiB), `--enforce-eager`, `--p2p` (the GPUs have peer-to-peer access, so vLLM's custom all-reduce replaces NCCL and CUDA graphs take less; off by default, the safer assumption), `--revision`. A T4 has no bf16, so serve in fp16 there; fp8 KV cache needs a newer GPU. Only dense models with full attention in every layer are modeled (Llama, Mistral without a sliding window, Qwen2, Qwen3). For Gemma 4, Qwen3.5, mixture-of-experts and sliding-window models the verdict is "unknown" and no command is written. Measured on Kaggle's 2x T4 (vLLM 0.32.0; Qwen2.5-0.5B, Qwen2.5-1.5B and Qwen3-1.7B; 21 runs varying TP, utilization, batched tokens, sequences, eager mode and context length), the predicted KV cache is within 2% of what vLLM allocated on every run, median 0.3% and worst 1.7%. The runs are in `calibrate/results/2026-12-02-serve/`; `docs/memory-model.md` has the derivation.
 
 ## Development
 
@@ -144,6 +145,8 @@ kaggle kernels push -p calibrate/kaggle-serve
 kaggle kernels output shravanibnikam/fitcheck-serving -p calibrate/results
 uv run fitcheck calibrate calibrate/results/serve_results.jsonl
 ```
+
+The notebook keeps every run's vLLM log in `serve_runs/`. When the log patterns in `calibrate/serve_sweep.py` change, `python calibrate/serve_sweep.py --reparse --results serve_results.jsonl --work-dir serve_runs` rereads them without another GPU run. Set `SMOKE = True` in the notebook for a 2-run smoke test.
 
 For training runs, `fitcheck calibrate` prints predicted against measured allocated memory for every run, with reserved memory for information, and writes `src/fitcheck/calibration.json`. It won't fit until the CUDA saved-tensor check in `calibrate/results/saved_tensors_cuda.json` matches.
 
