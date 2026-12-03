@@ -151,3 +151,20 @@ The notebook keeps every run's vLLM log in `serve_runs/`. When the log patterns 
 For training runs, `fitcheck calibrate` prints predicted against measured allocated memory for every run, with reserved memory for information, and writes `src/fitcheck/calibration.json`. It won't fit until the CUDA saved-tensor check in `calibrate/results/saved_tensors_cuda.json` matches.
 
 The `check` group installs torch, transformers and peft for the saved-tensor check only. CI doesn't install it. The `deepspeed` group installs DeepSpeed 0.19.9 and CPU-only torch, and a separate CI job runs the tests with it.
+
+`kernels/` holds a fused linear plus cross-entropy kernel written in Helion (Phase 6), which never materializes the logits; `docs/memory-model.md` explains it. It has its own `kernel` group: Helion 1.6.0, torch 2.14.1, and Triton 3.8.0 on Linux. The tests run on CUDA, or on CPU in Triton's interpreter on Linux. Triton has no macOS wheels, so on a Mac only the test that Helion lowers the kernels to Triton runs, and Docker gives you the interpreter:
+
+```
+uv run --group kernel pytest kernels                       # CUDA, or the lowering test only
+TRITON_INTERPRET=1 uv run --group kernel pytest kernels    # Linux without a GPU
+docker run --rm -v "$PWD":/src -w /src -e UV_PROJECT_ENVIRONMENT=/venv -e TRITON_INTERPRET=1 \
+  ghcr.io/astral-sh/uv:python3.12-bookworm-slim uv run --group kernel pytest kernels
+```
+
+The GPU tests and the benchmark (`kernels/bench.py`: peak memory and time against PyTorch and a chunked version, with Helion's autotuned configs) run on Kaggle's T4 in their own kernel. Set `SMOKE = True` in `calibrate/helion.ipynb` for the environment checks, the tests and one benchmark case:
+
+```
+kaggle kernels push -p calibrate/kaggle-helion
+kaggle kernels status shravanibnikam/fitcheck-helion
+kaggle kernels output shravanibnikam/fitcheck-helion -p calibrate/results
+```

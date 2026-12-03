@@ -305,6 +305,30 @@ For Qwen2.5-0.5B in fp16 with R = 256 that is 80 MiB on one GPU and 194 MiB at T
 
 Only dense models with full attention in every layer are modeled: Llama, Mistral without a sliding window, Qwen2 and Qwen3. For anything else the verdict is "unknown". Sliding-window and linear-attention layers (Gemma 4, Qwen3.5) go through vLLM's hybrid KV cache manager, which needs fewer blocks per sequence for those layers, so an estimate that ignored them could be wrong in either direction.
 
+## Fused linear cross-entropy kernel
+
+`kernels/fused_linear_ce.py` computes the output head and the loss without ever writing the [N, V] logits to GPU memory. It is three Helion kernels and a `torch.autograd.Function` around them. x is the final hidden states [N, H] in fp16, the weight is `lm_head` [V, H], and the loss is the mean over tokens whose target is not -100, as in `ForCausalLMLoss` after the shift. The idea is the same as Cut Cross-Entropy (Wijmans et al.).
+
+Each kernel computes logits one [tile_n, tile_v] block at a time, as an fp16 matmul with fp32 accumulation, and uses the block before moving on:
+
+- Forward, one program per token tile, looping over vocab tiles: an online logsumexp (a running max m and a running sum s; on a new block with max m', s becomes s·exp(m − m') plus the block's sum of exp(logit − m'), as in FlashAttention), and the target's logit. It writes the loss and lse = m + log s per token.
+- grad_x, one program per token tile, looping over vocab tiles: recompute the block, turn it into softmax − onehot with the saved lse, multiply by the weight block, add into the program's own rows of grad_x.
+- grad_weight, one program per vocab tile, looping over token tiles: the same recompute, the transpose times x, added into the program's own rows of grad_weight.
+
+**What it keeps.** The forward saves lse, 4 bytes per token, plus the targets the caller already has. Nothing in it grows with V. The PyTorch path peaks at (p + 3F)·V per token (see The output head), 2.1 MB per token for Qwen2.5's 151,936-entry vocabulary. The backward allocates fp32 accumulators for both gradients, 4·N·H and 4·V·H bytes, next to the fp16 gradients every method returns. The weight's accumulator does not depend on N but is not small: 0.93 GB for Qwen2.5-1.5B (H = 1536). So the head goes from O(N·V) to O(N·H + V·H).
+
+**What it costs.** Call one logits matmul 2·N·V·H FLOPs. PyTorch does three: the logits in the forward, and dlogits·W and dlogitsᵀ·x in the backward. The kernel does five: the forward, then each backward kernel recomputes the logits before its own gradient matmul. That is 5/3 of the head's matmul FLOPs. A chunked implementation (Liger Kernel) does three, because it computes the gradients during the forward for one chunk of tokens at a time, at the price of a [chunk, V] logits buffer.
+
+**Why two backward kernels.** grad_x sums over the vocabulary, grad_weight over the tokens. In one kernel tiled over tokens, every program would add into every row of grad_weight, which takes fp32 atomic adds: contended, and not deterministic, because the order of the additions changes from run to run. With two kernels each program owns the rows it writes, so plain loads and stores are enough and the result is the same every time. The price is one more recompute of the logits.
+
+**Precision.** The softmax math and every accumulator are fp32. softmax − onehot is cast to fp16 for the gradient matmuls, as PyTorch's backward does, but unscaled: the factor grad_output / num_valid is applied to the fp32 accumulators at the end. Scaled first, most entries would be about 1/V · 1/N, around 1e-9 at 8192 tokens, below fp16's smallest subnormal (6e-8), and would round to zero.
+
+**Partial tiles.** Helion masks loads past the end of a dimension to 0 and sets the padded lanes to the reduction's identity before each reduction: −inf for a max, 0 for a sum (`_mask_to` in `_compiler/node_masking.py`, visible in the generated Triton). Padded vocab columns never enter the logsumexp, and in the backward they meet zero-padded weight or x rows, so the kernels need no masks of their own.
+
+**Backend.** Helion's default backend, Triton (`settings.backend`, `HELION_BACKEND`), which supports sm_75. Its CuTe DSL backend is not an option on the T4: NVIDIA's CuTe DSL supports SM80 and newer, and Helion's `cute` extra pins `nvidia-cutlass-dsl[cu13]` 4.7.0, a CUDA 13 build, with a backend tuned for Blackwell's tcgen05 instructions (`_compiler/cute/backend.py`). Autotuning picks the block size of each loop, warps, stages and indexing per shape. `kernels/bench.py` records the chosen configs and the autotune time.
+
+**How it is tested.** `kernels/test_fused_linear_ce.py` compares the loss and both gradients with PyTorch in fp32, on CUDA, or on CPU in Triton's interpreter (`TRITON_INTERPRET=1`, Linux only), which runs the same generated Triton code with real tiles. Helion's own reference mode (`HELION_INTERPRET=1`) runs the kernel body as eager PyTorch with each tile covering its whole dimension, and its `hl.dot` calls `torch.mm` with `out_dtype`, which has no CPU or MPS kernel in torch 2.14.1, so it does not run on a Mac. There are no measured numbers for the kernel yet.
+
 ## Not modeled yet
 
 These are known gaps. Each should show up as error in the Phase 3 calibration runs or get its own term. The last three are detected from `config.json`: the CLI names them and answers "unknown" instead of "yes", unless the part it counts already exceeds the GPU, since what is left out only adds memory.
@@ -331,3 +355,9 @@ These are known gaps. Each should show up as error in the Phase 3 calibration ru
 - PyTorch CUDA notes, "Memory management", docs.pytorch.org/docs/stable/notes/cuda.html, and `c10/cuda/CUDACachingAllocator.cpp`.
 - safetensors format, github.com/huggingface/safetensors.
 - vLLM source, github.com/vllm-project/vllm, read at v0.32.0: `v1/worker/gpu_worker.py`, `v1/worker/gpu/model_runner.py`, `v1/worker/gpu/cudagraph_utils.py`, `v1/worker/gpu/sample/sampler.py`, `v1/worker/gpu/sample/gumbel.py`, `v1/worker/gpu/sample/penalties.py`, `config/vllm.py`, `distributed/device_communicators/base_device_communicator.py`, `distributed/device_communicators/custom_all_reduce.py`, `v1/worker/gpu_model_runner.py` (the V1 runner, first version), `v1/worker/utils.py`, `utils/mem_utils.py`, `v1/core/kv_cache_utils.py`, `v1/kv_cache_interface.py`, `v1/sample/sampler.py`, `v1/sample/ops/topk_topp_sampler.py`, `model_executor/layers/linear.py`, `model_executor/layers/vocab_parallel_embedding.py`, `model_executor/layers/logits_processor.py`, `config/model.py`, `platforms/cuda.py`.
+- Helion source, github.com/pytorch/helion, read at v1.6.0: `language/loops.py`, `language/creation_ops.py`, `language/matmul_ops.py`, `language/tile_interface.py`, `_compiler/node_masking.py`, `_compiler/cute/backend.py`, `runtime/settings.py`, `runtime/kernel.py`, `runtime/ref_mode.py`, `autotuner/effort_profile.py`, `examples/softmax.py`, `examples/attention.py`, `examples/fused_linear_jsd.py`, `examples/cross_entropy.py`.
+- Triton source, github.com/triton-lang/triton, read at 3.8.0: `python/triton/runtime/interpreter.py`.
+- Milakov and Gimelshein, "Online normalizer calculation for softmax", 2018. arXiv:1805.02867.
+- Dao et al., "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness", 2022. arXiv:2205.14135.
+- Wijmans et al., "Cut Your Losses in Large-Vocabulary Language Models", 2024. arXiv:2411.09009.
+- Hsu et al., "Liger Kernel: Efficient Triton Kernels for LLM Training", 2024. arXiv:2410.10989.
